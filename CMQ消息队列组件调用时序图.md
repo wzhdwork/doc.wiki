@@ -1,0 +1,1 @@
+![CMQ消息队列组件调用时序图](https://img.ibingli.cn/case/202002/cIQMQMefPkFYxheW.png)
