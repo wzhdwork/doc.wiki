@@ -1,0 +1,221 @@
+# 缓存模块设计文档
+
+## 1. 背景和需求
+- 随着APP使用用户变多，相关的操作行为也大大增加，后台数据库的压力很快变大，开始出现数据库处理缓慢、超时等现象
+- 因为后台有部分业务需要频繁更新数据库字段，有的是数字类型字段的累加操作，有的是各种类型字段的集体更新，所以计划引入一个数据缓存组件减少数据库压力，提升服务相应速度
+- 考虑到我们不仅有频繁读操作，也有频繁写操作，有些业务数据更新了还需要实时显示最新数据，所以仅仅从持久化数据库中提取数据进行缓存是不够的，我们需要在数据更新时首先更新分布式缓存，然后在合适时机同步数据到底层数据库
+- 虽然分布式缓存服务可能存在数据丢失问题，延迟同步缓存数据到底层数据库可能造成关键数据丢失，但是结合我们的业务特征，有些业务数据是可以容忍可能的数据丢失的；对于某些严格要求数据一致性的业务数据，我们可以使用 mysql，并且放弃缓存处理
+- 鉴于我们具体的业务特征，我们自己开发了一套缓存组件
+
+## 2. 缓存组件设计思路
+### 2.1 直接读写底层数据库和通过缓存组件读写数据库的方法分开
+- 目前我们只在基于 mongo 的Service、DAO 类中增加了通过缓存组件读写数据的方法
+```
+绝大部分通用缓存读写方法写在了父类中：
+cn.ibingli.store.persist.mongo.BaseMongoService
+cn.ibingli.store.persist.mongo.MongoBaseDao
+具体业务表子类只需引用父类的缓存处理方法即可；
+```
+
+### 2.2 缓存更新时必须使用缓存提取
+- 当你在某个业务中为某个表数据操作使用了类 cachUpdate 操作时，你在各个相关业务中如果要读取同样的表的最新数据，请务必使用类 cachQuery 操作，因为我们缓存组件的特征是缓存中的数据比较新
+
+### 2.3 数据的删除操作会立即同步到底层数据库
+- 缓存组件也并非那么不近人情，当你执行 BaseMongoService 基础类的：delBy、delById、delMulti、logicDeleteById、logicMultiDelete、cacheLogicDeleteById 等方法时，会同时更新缓存中的数据记录和底层数据库的记录
+- 当你准备通过优先缓存的方式逻辑删除数据时，建议你执行：cacheLogicDeleteById，而不是设置相关记录的 deleted=1 后执行：cacheUpdate （不过可以优化，以识别这类处理）
+
+### 2.4 缓存实体对象
+- 我们将实体对象从底层数据库加载到分布式 Redis 中
+- 真正缓存到 redis 中的实体对象是一个包装类对象：
+  cn.ibingli.store.cache.redismongo.MongoCacheEntity
+```
+查看该类数据结构：
+private T entity;
+private boolean dirty = false;
+private boolean syncFail = false;
+private Set<String> dirtyColumns = new HashSet();
+private Set<String> incrColumns = new HashSet();
+// 下次同步时间点
+private Long flushTime;
+
+分析：
+底层的数据实体对象设置到包装对象：entity 属性中；
+当数据记录有更新未同步到底层数据库中时，dirty = true;
+当缓存中的数据同步到底层数据库失败时：syncFail = true；
+当前数据记录中脏字段名称录入：dirtyColumns ；
+当前数据记录中脏字段中使用了 cacheIncr 方法更新的字段录入：incrColumns；
+当前记录预设的准备同步到底层数据库的时间点：flushTime
+```
+- 当执行缓存组件的类 cachUpdate 方法时，会更新 redis 缓存中对应实体包装记录的 dirtyColumns 值，以及更新 entity 值
+
+### 2.5 对于单独更新一个数字型字段的优化
+- 我们对缓存中的实体对象属性进行更新是比较消耗资源的，速度也会比较慢；如果我们只想原子更新记录中的某个数字类型的字段，可以直接调用方法：
+cacheIncr 类方法
+- 当调用 cacheIncr 类方法时，缓存组件会另外通过一个独特的散列缓存，调用其 hincr 方法原子性地更新某条记录的属性值，这样，当读取缓存实体的最新信息或者持久化到底层数据库时，会特意从该缓存中读取这类数字类型的字段，合并到缓存实体对象中
+- 该类操作的实现代码还可以继续优化，目前的实现还是有点笨重
+
+### 2.6 缓存更新加锁
+- 如果执行 cachUpdate 类操作（包括 cachIncr），我们需要使用全局锁锁定指定要更新的一条记录，更新其字段后再存入缓存
+- 当使用类 cacheQuery 尝试从缓存中加载数据时，如果缓存中有对应记录的数据，则直接使用缓存数据；如果缓存中没有对应记录的数据，则会先加全局锁，再从底层数据库中读取实体数据，加载到缓存中
+
+### 2.7 定时线程批量同步缓存数据到底层数据库
+- 当使用类 cacheQuery 方法尝试从缓存中读取实体数据时，如果缓存中没有数据，则从底层数据库加载数据到缓存，同时设置该缓存的失效时间、下次同步数据库的时间
+- 定时线程将检查达到了同步数据库时间点的缓存记录，将缓存中的数据批量同步到底层数据库
+- 定时线程类：
+  cn.ibingli.store.cache.redismongo.BatchFlushDirtyEntityTask
+  
+### 2.8定时线程清理缓存数据
+- 当使用类 cacheQuery 方法尝试从缓存中读取实体数据时，如果缓存中没有数据，则从底层数据库加载数据到缓存，同时设置该缓存的失效时间、下次同步数据库的时间
+- 定时线程将检查达到了过期时间点的缓存记录，首先检查缓存中的数据是否有变更，有变更先同步数据，然后清理实体记录的缓存
+- 定时清理缓存一是为了节省缓存，随着系统的长久使用，一部数据会变成冷数据，无需继续占用缓存；另外，如果数据一直放在缓存里，就会导致没有办法从底层数据库提取数据，如果底层数据库的数据因各种特殊原因被改动但是没有同步到缓存，就会导致缓存中的数据反而不正确，不能及时暴露问题
+- 定时线程类：
+  cn.ibingli.store.cache.redismongo.BatchClearExpireEntityTask
+  
+## 3. 缓存组件关键代码和处理逻辑
+### 3.1 查看从缓存中提取一条记录的处理逻辑
+- 观察代码：BaseMongoService#cacheQueryById
+```
+该查询实现最终调用到如下代码：
+MongoCacheManager.getInstance().cacheGetById(getEntityClass(), id);
+
+我们观察代码：MongoCacheManager#cacheGetById() 的实现细节，
+首先，尝试从 redis 中拿到包装对象：
+MongoCacheEntity proxyEntity = getProxyEntity(typeName, id);
+如果 redis 中没有缓存对应的记录，则返回 null，如果存在，则从包装对象里提取真实的实体对象；
+如果缓存中不存在记录，则首先执行全局锁定，防止并发冲突，因为可能存在并发现象，所以在争取到
+全局锁后，再次尝试从 redis 中拿数据；
+这样做的好处是：如果当前要提取的数据是热数据，就能尽量减少全局锁的使用，只有当必须用到全局
+锁时才使用锁的功能，当缓存中没有对应的记录时，要从底层数据库中加载，必须使用全局锁；
+从底层数据库中加载数据到缓存中，需要构造实体包装对象，需要设置相关缓存：
+long now = System.currentTimeMillis();
+long flushTime = now + 5L * 60L * 1000L;
+long expireTime = now + 2L * 5L * 60L * 1000L;
+MongoCacheEntity proxyEntity = new MongoCacheEntity();
+proxyEntity.setEntity(cachedEntity);
+proxyEntity.setDirty(false);
+proxyEntity.setSyncFail(false);
+proxyEntity.getDirtyColumns().clear();
+proxyEntity.getIncrColumns().clear();
+proxyEntity.setFlushTime(flushTime);
+					
+SpringRedisCacheManager.getInstance().zAdd2(EntityCacheKeyConstant.ZSET_ENTITY_EXPIRE_TIME_FREFIX + typeName, expireTime, entity.getId());
+SpringRedisCacheManager.getInstance().zAdd2(EntityCacheKeyConstant.ZSET_ENTITY_NEXT_FLUSH_TIME_FREFIX + typeName, flushTime, entity.getId());
+
+至此，我们继续回到方法：MongoCacheManager#cacheGetById()
+在从缓存中拿到实体对象后，我们执行一次合并操作，然后返回缓存对象：
+this.mergeEntity(entity);
+```
+
+### 3.2 缓存组件中的辅助缓存key
+```
+数据实体缓存：
+entity_{entityClassName}_{id}，例如，User 记录 1000 的缓存key：entity_User_1000
+
+实体记录的缓存失效时间：
+zset_expireentity_time_{entityClassName}
+这是一个有序集合，value 为记录 id 值， score 为缓存失效时间戳；
+
+下次同步缓存信息到底层数据库的时间：
+zset_next_flushentity_time_{entityClassName}
+这是一个有序集合，value 为记录 id 值， score 为缓存下次同步时间戳；
+
+记录执行了 cacheIncr 后的缓存，这是一个散列缓存：
+incr_{entityClassName}_{id}
+例如对病例 1 的观看次数执行了 cacheIncr 后，将构建缓存：
+incr_Case_1，存在一个 field = viewCount, value = {xxx} 的散列记录，
+因为 Case 表不止 viewCount 一个属性可能递增，还可能有：voteCount， commentCount ....
+
+脏记录标记缓存，这是一个无序集合缓存，当一个表记录发生数据更新，则在此处标记某条记录变脏：
+dirty_entity_ids_{entityClassName}
+集合元素 member 值为记录 id 值；
+
+表记录变脏时间点缓存，这是一个散列缓存，field 为记录id值，value-为数据最近更新时间戳：
+dirtyentity_time_{entityClassName}
+感觉可以考虑和缓存：dirty_entity_ids_{entityClassName} 合并，做成一个有序集合
+
+最近一次缓存同步到底层数据库的时间：
+flushentity_time_{entityClassName}
+这是一个散列缓存，field = 记录id值，value = 最近一次缓存同步时间戳
+
+```
+
+### 3.3 更新缓存处理逻辑
+- 观察代码：BaseMongoService#cacheUpdateFirst
+```
+该查询实现最终调用到如下代码：
+MongoCacheManager.getInstance().cacheUpdateOne(update);
+
+我们观察代码：MongoCacheManager#cacheUpdateOne() 的实现细节，
+首先，执行一个全局锁，在锁内，尝试从缓存或底层数据库中加载记录的实体，如果不存在，则放弃缓存更新；
+如果存在，首先标记脏记录，然后确保记录在缓存中，然后从更新字段中提取脏字段：
+Set<String> dirtyColumns = getDirtyColumns(entity, cachedEntity);
+proxyEntity.getDirtyColumns().addAll(dirtyColumns);
+if (proxyEntity.getDirtyColumns().isEmpty()) {
+	return true;
+}
+proxyEntity.setEntity(cachedEntity);
+proxyEntity.setDirty(true);
+
+接下来，比较是否到了将缓存数据同步到底层数据库的时间，如果未到，则仅更新缓存，否则，
+执行同步到数据库的处理，同时标记缓存数据不脏：
+syncEntity(proxyEntity, false);
+
+优化建议：此处可以检查缓存记录是否到了过期时间，如果到了过期时间，可以在同步数据库后
+执行过期处理。
+```
+
+### 3.4 记录数字字段原子增加处理逻辑
+- 观察代码：BaseMongoService#cacheIncrById
+```
+该查询实现最终调用到如下代码：
+MongoCacheManager.getInstance().cacheIncr();
+
+我们观察代码：MongoCacheManager#cacheIncr() 的实现细节，
+类似 MongoCacheManager#cacheUpdateOne() 的实现，不过增加了一个独立缓存：
+incr_{entityClassName}_{id} 记录相关数字字段的最新值。
+
+```
+
+### 3.5 过期缓存记录的处理逻辑
+- 观察代码：MongoCacheManager#expireEntity
+```
+1. 如果在缓存中没有发现记录，则代表其他线程已经执行了过期处理，可以直接跳过；
+2. 如果发现缓存记录没有变脏，也可以直接过期，通过下面代码删除辅助缓存：
+   clearExpiredEntityCache(typeName, id);
+3. 本代码实现了有一些更严谨的校验代码，主要用于处理并发环境下相关缓存被干扰，错误识
+   别过期的健壮性逻辑
+4. 如果过期初期时发现缓存数据脏了，则先执行缓存同步，再执行过期：
+   boolean syncResult = syncEntity(proxyEntity, true);
+   if (syncResult) {
+	clearExpiredEntityCache(typeName, id);
+   }
+```
+
+### 3.6 强制同步缓存数据到底层数据库的处理逻辑
+- 观察代码：MongoCacheManager#flushCache
+```
+1. 如果在缓存中没有发现记录，则代表其他线程已经执行了过期处理，可以直接跳过；
+2. 如果发现缓存中有记录，很简单，直接执行如下代码即可：
+   syncEntity(cachedProxyEntity, true);
+```
+
+### 3.7 定时线程批量同步缓存数据到底层数据库
+- 观察线程类代码：cn.ibingli.store.cache.redismongo.BatchFlushDirtyEntityTask
+```
+1. 基于缓存：dirty_entity_ids_{entityClassName} 检查每个表的脏数据记录
+2. 为了优化处理，减少无效处理次数，在提取了脏数据记录ID集合后，在发出同步数据
+   请求前，先校验数据是否真的变脏，不脏的记录跳过，然后执行批量同步：
+   MongoCacheManager.getInstance().flushAllDirty(entityCacheKeySet, oneTableName);
+3. 可以看到此处使用了批量同步的处理方式，这是为了提升批量处理的速度，所以没有为每条
+   同步记录加锁，考虑到并发问题，这种批量同步的处理不会清理掉每个缓存记录的脏字段标
+   记，只负责同步数据到底层数据库，以及批量更新了本批记录的最近同步时间（而且是一个
+   保守时间），这样，其他线程有单记录更新时可以通过全局锁确保缓存数据一致性。
+```
+
+### 3.8 定时线程批量执行缓存过期处理
+- 观察线程类代码：cn.ibingli.store.cache.redismongo.BatchClearExpireEntityTask
+```
+1. 基于缓存：zset_expireentity_time_{entityClassName} 检查每个表的过期记录
+2. 过期处理需要对每一条记录加锁，执行如下方法即可：
+   MongoCacheManager.getInstance().expireEntity(oneTableName, entityId, false);
+```
