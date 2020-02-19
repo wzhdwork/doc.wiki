@@ -1,0 +1,345 @@
+# CMQ消息队列组件设计思路
+
+## 1. 背景
+- 早期APP首页病例时间线功能，需要针对每个用户推荐其感兴趣的最新病例，每隔1分钟重新计算展示给每个用户的病例列表，并排序。
+- 早期每当创建新病例时，即在对应 API 接口的切片方法里同步向相关用户发送站内通知、手机IM提醒消息。
+- 早期每当病例新增评价时，即在对应 API 接口的切片方法里同步向相关用户发送站内通知、手机IM提醒消息。
+- 早期每当病例评论被点赞、回复时，即在对应 API 接口的切片方法里同步向相关用户发送站内通知、手机IM提醒消息。
+- 为病例增加补充说明、病例下结论、病例被收藏、病例被关注、评论被感谢、发布文章、文章收藏等等行为都触发同步提醒功能。
+- 随着APP用户的增多和用户活跃度的变大，这些同步的处理常常导致相关的接口调用返回迟缓、用户体验不好、有时甚至操作失效数据丢失。
+- 随后后台遇到越来越多的耗时、并且可以异步执行的操作，例如各类统计、导出、延迟操作等。
+- 后台准备引入一个快捷、方便的异步消息组件服务，因公司云主机使用的腾讯的，经过考察，决定引入腾讯的 CMQ 异步消息服务。
+
+## 2. CMQ 关键特征和介绍资料
+- CMQ 支持后台主动拉消息和后台接受推消息，鉴于我们测试环境和生产环境配置未隔离，以及防止网络异常导致CMQ服务端推消息失败，我们目前使用主动拉消息方式，同时后台针对拉消息特征开发了一个对接组件，确保能及时拉取最新消息和隔离测试环境和生产环境。
+- CMQ 支持消息的订阅和发布。
+- CMQ 支持延迟消费消息，不过延迟时间不能超过 1 小时，后台开发的对接组件支持超过 1 个小时的延迟消息发送。
+- CMQ 组件的部分文档资料：
+```
+https://cloud.tencent.com/document/product/406/6107
+https://www.sohu.com/a/198167501_756465
+https://blog.csdn.net/hao_yunfeng/article/details/82841640
+https://cloud.tencent.com/document/product/406/6880
+https://cloud.tencent.com/developer/article/1004376
+```
+- 其他
+## 3. 本地对接组件设计思路
+### 3.1 针对测试环境和生产环境隔离的设计思路
+- 后台向指定队列发送消息
+- 使用消息队列组件服务的客户端不必区分测试环境和生产环境，不过在客户端通过本地对接组件发送消息时，本地对接组件对传入的队列名称做了加工（加前缀），测试环境的前缀和生产环境的前缀各不相同
+- 本地对接组件在拉取消息队列中的消息时，组件初始化时识别是测试环境还是生产环境，测试环境仅拉取有测试环境前缀的队列下的消息，生产环境仅拉取有生产环境前缀的队列下的消息
+### 3.2 针对延迟消息的优化
+- CMQ 目前只支持延迟时间在 1 个小时之内的延迟消息发送
+- 本地对接组件在收到客户端提交的消息时，如果发现其 delaySeconds 值小于 3600，则正常调用 CMQ 的 SDK 发送消息；
+如果发现 delaySeconds  值大于 3600，则首先将消息缓存到本地 Redis 中，然后另外有个定时任务运行，检查有延迟消息剩余延迟时间小于 3600 秒了，则自行再次提交该消息到 CMQ 服务平台。
+### 3.3 消费端拉消息的实时性优化
+- 用户提交的异步消息不但在 CMQ 服务平台端有保存，我们在本地数据库中也存储了用户提交的异步消息，同时根据一定的规则定时清理掉无效数据和过期数据
+- 向 CMQ 平台拉取消息的行为不能是盲目的定时反复轮询，如果最近都没有新消息，则反复轮询是浪费，同时也增加了 CMQ 平台的压力；如果设置的轮询间隔过长，也影响了消息的及时性。
+- 为确保拉取消息的及时性，同时减少 CMQ 平台的压力，一般情况下我们的消息消费端不轮询 CMQ 平台，拉取消息
+- 我们在以下三类场景下唤醒消息拉取调度线程轮询 CMQ 平台，尝试拉取最新消息：
+```
+（1）在客户端通过本地对接组件发送异步消息时，立即唤醒消息拉取调度线程，该线程如果拉取
+到了可消费消息，则继续拉取下一批，如果拉取不到消费消息，则间隔 1 秒后尝试再拉取一
+次。
+（2）本地对接组件设计了一个消息消费服务唤醒的一个定时器，该定时器记录所有需要消费的消
+息时间值（可消费的时刻值），同时做了一个优化：消费时刻值在 1 秒间隔内的进行合并；然
+后将这些时刻值放到有个有序集合里，利用java对象的 Object.wait（timeout）机制定时
+唤醒消息拉取调度线程；同时为了防止各类情况产生的隐患，该定时器每隔 10 秒也会强制唤醒
+消息拉取调度线程。
+（3）消息拉取调度线程支持集群，为了防止某个较早启动的机器一次性拉取了大部分的异步消息
+到本地进行消费，导致其他机器空闲，造成资源利用不均衡，我们设置了消息拉取调度线程同时
+处理任务的上限；当消息拉取调度线程拉取并正在处理的任务数量达到上限时，将阻塞，暂时不
+再拉取新消息，当异步消息完成处理后，将唤醒消息拉取调度线程再次拉取消息。
+
+```
+- 前面提到了客户端提交，及时通知集群中的消息拉取调度线程，这里利用的是 Redis 的订阅机制实现的，消息消费者订阅主题：distribute_notifyall_add_mq_message_notify，当消息生产者产生了新消息时，对该主题发布消息；消息消费者监听到了消息，则唤醒：消息拉取调度线程
+### 3.4 本地对接组件对异步消息功能的扩展
+- 客户端提交异步消息后，可以接着处理其他事物，那么，在合适的时间点，是否还可以同步等待异步任务的处理结果，再做后续的事情？
+- 为了提升机器集群的利用率，是否可以将一个大任务细分成多个子任务，然后为它们配置一个逻辑上的“组名”，客户端在提交多个子任务，让集群异步并行处理后，接着处理其他事项，然后在随后某个合适的时间点，同步等待该组子任务的执行完成？然后再做后续的事情？
+- 能否模拟 Redis 的通道概念（pipeline），为一批任务定义一个逻辑上的通道概念，处于同一通道中的任务按照有效执行时间排序，同一通道中的任务按照次序来执行，前面的任务未执行完毕、或者出现异常，阻塞后面的任务执行。通道中的任务可以归属于不同的队列类型，后面会讲到异步任务的处理器是基于队列来进行分配的。
+- 如果客户端发布了一个异步消息，只希望与它位于同一个JVM中的消息消费线程进行调度消费。
+- 消息拉取调度服务器是个集群，集群中每台机器的资源、能力可能存在差异，如果我们希望指定每台机器只能消费指定类型的消息，是否可支持？
+- 本地对接组件目前支持以上的扩展功能
+
+## 4. CMQ服务平台的缺点
+在生产环境中投入使用 CMQ 组件后，我们发现它存在很多问题，可能我们需要更换消息队列平台、或者花更多的精力在CMQ技术支持的帮助下解决相关问题、或者干脆自已开发一个轻量的消息队列组件。
+- 前面提到我们在客户端提交异步消息时，也会在本地备份异步消息相关信息，这个本地表是：MqTask，我们可以查看消息记录的几个关键时间属性：sendTime， executeTime， waitTime， finishTime；可以看到很多时候客户端产生的消息很久之后才会被消费，这个时间间隔从几秒到几十分钟都存在，有时甚至更久；我们多次排查日志发现这并非本地对接组件的bug。
+- 消息拉取调度线程在拉取指定队列的消息时，经常拉取到了其他队列的消息；这个也是很奇怪的问题，我们在本地对接组件中添加了很多监控日志，以及多次 codeView，都没发现本地对接组件的问题，而 CMQ 的技术支持也不认为是他们的问题。这导致我们在 CMQ 消息消费处理组件中不得不添加奇怪的代码了应对这种问题。
+- CMQ的以上两个使用体验都是致命的，甚至不如直接从本地备份表：MqTask 中消费异步消息，这导致了我后来自己设计了一个轻量的有序异步消息组件，这个问题将在“有序异步消息组件”主题中进行详细介绍。
+## 5. 本地对接组件的关键类和代码
+前面提到了基于 CMQ 的异步消息组件和后来自行设计的“有序异步消息”组件，以及本地对接组件针对异步消息的几个实用的扩展功能，目前这些功能都已经集成到了本地对接组件里了，我们后面统一称之为“消息队列组件”。
+### 5.1 异步消息客户端类
+客户端提交异步消息通过一个统一的入口：
+cn.ibingli.modules.asyncscheduler.mq.MQProducer
+这是一个单例模式类，在 WEB 服务器启动时对其进行初始化和单例创建。
+下面介绍其关键方法：
+
+- submit 方法：
+  该方法用户客户端提交异步消息
+ ```
+ 参数：queueName 为必填参数，代表消息所属队列，方法实现会识别当前是测试环境还是生产
+ 环境，将基于环境类型对消息队列名称进行加工调整。
+ 参数：taskGroupName 为可选参数，当你希望多次提交异步消息，同时希望将这批异步消息
+ 归为同一组时，可以设置组名，后面调用同步等待异步消息执行结果接口时可以将该组名作为参数。
+ 参数：message 代表客户端消息内容；这个封装的不够严谨，客户端不需要填写这些属性的值：
+ msgId， localMsgId，traceId。
+ 注意：后台根据消息子类型识别为 CMQ 异步消息还是有序异步消息，有序异步消息是 
+ SerialMQMessage 类型或者是其子类，其他类型的异步消息都当做是 CMQ 异步消息，不同
+ 的消息类型，后台使用的底层消息组件是不同的。
+ 参数：isAwait 代表一个约定，异步消息发送出去后，后续处理会不会再调用方法：
+ MQProducer#awaitFinish 同步等待异步消息处理结果，如果设置 isAwait=true，在组
+ 件内部会做一些额外的标记和处理（这个可以优化，减少使用者必知项），目前如果设置了 
+ isAwait=false，则后面再调用：MQProducer#awaitFinish 方法时会无效（可以优化下）。 
+ ```
+- submitLocalQueue 方法：
+```
+该方法参数含义同：submit 方法，用途是提交的异步消息只能同JVM的异步消息消费线程消
+费，实现方式是为传入的队列名称末尾加了点料，导致集群中的其他消费线程无法拉取到这个消
+息。
+```
+- awaitTaskGroup 方法：
+```
+如果提交一个或一组异步消息后，在后面某个时刻希望同步等待异步消息的执行结果，可以调用
+本方法进行同步等待，该方法有一个可选参数：MQTaskAwaitChecker；因为 awaitTaskGroup 
+同步等待异步消息处理完成的基本逻辑是这样的：异步任务完成后通过 redis 订阅机制广播任
+务处理完毕，监听该主题的消息生产者将在内存中标记该消息处理完成，如果 awaitTaskGroup 
+方法发现没有完成的消息，将阻塞等待。基本上这样的逻辑是没有问题的，不过如果你对识别异
+步消息是否完成消费另有更灵活的校验方式的话，可以传入自定义的：MQTaskAwaitChecker 
+实现，它的功能是在轮询异步消息的完成标志发现有消息尚未处理完毕准备阻塞前，再执行一次
+ MQTaskAwaitChecker 实现中的相关方法，如果返回为 true，则认为该异步消息处理完
+ 毕，否则阻塞等待。
+```
+- notifyAll 方法：
+```
+这是 MQProducer 实现了接口：DistributeSync 的方法；
+MQProducer 在执行 init 方法时会通过代码：
+RedisDistributeNotifyListener.getInstance().registProcessor 注册到 redis 
+订阅消息监听器里，该监听器在监听到订阅者感兴趣的主题后，会回调订阅者的 notifyAll 方法；
+该方法用于实现前面提到的，异步消息被消费处理后，发布消息到该主题下，告知异步消息处理
+完成。
+```
+- 内部定时线程：ClearDirtyCacheTask
+```
+MQProducer 在提交异步消息后，为了支持 awaitTaskGroup 功能以及统计日志打印，会在
+内存中缓存了一些数据，这些缓存数据如果不能有效清理掉，系统运行越久就会堆积越多的无用
+缓存，所以增加了一个定时清理无效缓存的线程。
+```
+### 5.2 异步消息拉取调度服务
+这里有一批工具类，属于异步消息消费端组件
+ - 异步消息监听线程：MQConsumerListener
+ ```
+ 这个是专门监听处理 CMQ 消息的线程，这也是个单例对象，在初始化对象的时候创建了所有拉
+ 取调度 CMQ 消息的 MQQueueTaskConsumerScheduler 对象，同时监听是否有新的异步消
+ 息提交，如果有，则唤醒阻塞的调度器（MQQueueTaskConsumerScheduler）；可以优化
+ 下，因为当异步消息是延迟消息时也唤醒了。
+```
+- 延迟消息管理器：MQTimerTaskManager
+```
+这个是专门处理 CMQ 类延迟消息的管理器，其实它在启动时做了很多工作：
+确保启动：MQConsumerListener；
+为每个消息队列启动：TimerMQNotifyListener；
+监听延迟消息的生产，当发现有新建的延迟消息时，尝试在 TimerMQNotifyListener 中
+监听其可消费时间，确保及时唤醒消息拉取调度器；
+为支持超过 1 个小时延迟的 CMQ 消息，启动了线程：TimerMessagePushThread；
+TimerMQNotifyListener 中监听的未来待消费消息的消费时间点不能存储过多，如果
+延迟消费消息从延迟 1 小时到延迟几天几个月的都存在，没必要提前存储到 
+TimerMQNotifyListener 的缓存字段里，可以仅在延迟消息快要发送到 CMQ 中时再
+缓存到 TimerMQNotifyListener 相关字段里进行监控，所以还需要启动一个定时线程：
+ScanTimerCacheThread；
+```
+ - 队列消息拉取调度器：MQQueueTaskConsumerScheduler
+```
+这个就是前面提到过的 CMQ 异步消息拉取调度器，一个调度器专门拉取一个消息队列下的 CMQ 消息；
+当 CMQ 服务器端没有可消费消息时，该调度器阻塞等待唤醒；
+当本调度器被唤醒后，将尝试从 CMQ 平台拉取指定队列的消息，拉取到消息后解析出每条消
+息，并组装到 MQMessageWorker 中开始消费消息，通过线程池消费消息；
+异步消息完成处理后可以执行方法：report 广播告知消息完成处理。
+```
+ - 异步消息消费woker：MQMessageWorker
+ ```
+这个是异步消息消费工作类，其实最关键的是它将通过异步消息配置文件中设置的用户自定义的
+消息处理器来做业务处理，本 worker 自身用于维护消息消费中通用的状态变更、以及规范处
+理流程。
+```
+ - 异步消息拉取调度器定时唤醒线程：TimerMQNotifyListener
+ ```
+ 这个类是为了确保延迟消息能够在约定时间被消息拉取调度器发现，进行调度消费；
+ 其实现原理就是将近期待消费消息的时间点放入一个优先级队列里，利用 Object.wait
+ 机制定时唤醒 MQQueueTaskConsumerScheduler，为防止优先级队列里时间接近（相差
+ 1秒以内）的记录过多导致消耗内存和频繁唤醒 MQQueueTaskConsumerScheduler，
+ 对相关逻辑做了优化，合并了相差 1 秒以内的时间点。
+```
+ - CMQ 消息队列工厂：MQQueueManagerFactory
+ ```
+ 本方法用于在 web 启动时尝试在 CMQ 平台创建所有的消息队列。
+```
+ - CMQ 消息队列管理器：CMQQueueManagerImpl
+ ```
+这个其实是 CMQ 的SDK代码本地化，用于支持消息队列相关的底层服务。
+```
+
+## 6. 消息队列相关的配置逻辑
+### 6.1 解析配置文件
+在观察消息队列组件源码时，你会发现类 MQConsumerListener，
+MQQueueTaskConsumerScheduler 还有其他几个类都通过方法：
+MqUtil.getInstance().getMqConfig().getMqWorkerList()；
+提取消息队列相关的配置信息，消息队列配置文件可以在 gw 工程中找到：
+mq.properties ；
+在配置文件 define-prod.properties 中导入了该配置文件：
+@include.mq.file=mq.properties ；
+那么系统是在何时解析并初始化消息队列相关的配置的呢？
+
+- web服务器启动(WebInitListener#initEnv)时首先解析加载系统中的所有配置信息：
+```
+CosConfigUtil.getInstance().init();
+```
+- 然后基于已加载的全量的配置信息，通过如下代码组装消息队列配置属性：
+```
+MqUtil.getInstance().init();
+```
+
+### 6.2 配置文件
+测试环境和生产环境应该使用同样的配置内容，除非测试环境的部分异步任务还处于调试阶段不能上线，目前最新的消息队列配置文件是：
+```
+mq.properties 配置文件内容：
+# APP端加密日志解析处理异步任务（使用美团日志工具生成的日志，目前尚未正式使用）
+mq.queue.statLogParseQueue=grp1
+worker.mq.statLogParseQueue=worker11
+worker.mq.statLogParseQueue.poolSize=10
+worker.mq.statLogParseQueue.visibilityTimeout=60
+worker.mq.statLogParseQueue.messageClass=cn.ibingli.common.message.mq.statlog.StatLogParseMessage
+worker.mq.statLogParseQueue.handler=cn.ibingli.worker.statlog.handler.StatLogParseHandler
+
+
+# 用户病例时间线缓存重构队列
+mq.queue.userCaseTimeLineCacheRebuildQueue=grp1
+worker.mq.userCaseTimeLineCacheRebuildQueue=worker12
+worker.mq.userCaseTimeLineCacheRebuildQueue.poolSize=10
+worker.mq.userCaseTimeLineCacheRebuildQueue.visibilityTimeout=10
+worker.mq.userCaseTimeLineCacheRebuildQueue.messageClass=cn.ibingli.common.message.mq.user.UserCaseTimeLineCacheRebuildMessage
+worker.mq.userCaseTimeLineCacheRebuildQueue.handler=cn.ibingli.worker.user.handler.UserCaseTimeLineCacheRebuildHandler
+
+# 添加新病例后推送提醒相关用户
+mq.queue.newCaseNotification=grp1
+worker.mq.newCaseNotification=worker13
+worker.mq.newCaseNotification.poolSize=10
+worker.mq.newCaseNotification.visibilityTimeout=3600
+worker.mq.newCaseNotification.messageClass=cn.ibingli.common.message.mq.notification.NewCaseRemindMessage
+worker.mq.newCaseNotification.handler=cn.ibingli.worker.notification.handler.NewCaseRemindHandler
+
+# 病例下结论后推送提醒相关用户
+mq.queue.caseHasConcludePushQueue=grp1
+worker.mq.caseHasConcludePushQueue=worker14
+worker.mq.caseHasConcludePushQueue.poolSize=10
+worker.mq.caseHasConcludePushQueue.visibilityTimeout=3600
+worker.mq.caseHasConcludePushQueue.messageClass=cn.ibingli.common.message.mq.notification.CaseHasConclusionRemindMessage
+worker.mq.caseHasConcludePushQueue.handler=cn.ibingli.worker.notification.handler.CaseHasConclusionRemindHandler
+
+# 导出统计文件
+mq.queue.exportStatFileQueue=grp1
+worker.mq.exportStatFileQueue=worker15
+worker.mq.exportStatFileQueue.poolSize=10
+worker.mq.exportStatFileQueue.visibilityTimeout=3600
+worker.mq.exportStatFileQueue.messageClass=cn.ibingli.common.message.mq.export.ExportStatFileMessage
+worker.mq.exportStatFileQueue.handler=cn.ibingli.worker.export.handler.ExportStatFileHandler
+
+# 实视混流
+mq.queue.rvMixStreamOperationQueue=grp1
+worker.mq.rvMixStreamOperationQueue=worker16
+worker.mq.rvMixStreamOperationQueue.poolSize=0
+worker.mq.rvMixStreamOperationQueue.visibilityTimeout=600
+worker.mq.rvMixStreamOperationQueue.messageClass=cn.ibingli.common.message.mq.rv.RVMixStreamOperationMessage
+worker.mq.rvMixStreamOperationQueue.handler=cn.ibingli.worker.rv.handler.RVMixStreamOperationHandler
+
+
+# 直播结束收的收尾处理
+mq.queue.liveStopDisposeQueue=grp1
+worker.mq.liveStopDisposeQueue=worker17
+worker.mq.liveStopDisposeQueue.poolSize=50
+worker.mq.liveStopDisposeQueue.visibilityTimeout=600
+worker.mq.liveStopDisposeQueue.messageClass=cn.ibingli.common.message.mq.video.LiveStopMessage
+worker.mq.liveStopDisposeQueue.handler=cn.ibingli.worker.video.handler.LiveStopDisposeHandler
+
+# 合并直播录像小文件
+mq.queue.mergeLiveRecordFileQueue=grp1
+worker.mq.mergeLiveRecordFileQueue=worker18
+worker.mq.mergeLiveRecordFileQueue.poolSize=50
+worker.mq.mergeLiveRecordFileQueue.visibilityTimeout=600
+worker.mq.mergeLiveRecordFileQueue.messageClass=cn.ibingli.common.message.mq.video.LiveRecordFilesMergeMessage
+worker.mq.mergeLiveRecordFileQueue.handler=cn.ibingli.worker.video.handler.LiveRecordFileMergeHandler
+
+# 视频剪辑
+mq.queue.clipsVideoFileQueue=grp1
+worker.mq.clipsVideoFileQueue=worker19
+worker.mq.clipsVideoFileQueue.poolSize=50
+worker.mq.clipsVideoFileQueue.visibilityTimeout=600
+worker.mq.clipsVideoFileQueue.messageClass=cn.ibingli.common.message.mq.video.VideoClipsMessage
+worker.mq.clipsVideoFileQueue.handler=cn.ibingli.worker.video.handler.VideoClipsHandler
+
+```
+注意：测试环境的 define-dev.properties 和生产环境的 define-prod.properties 指向的消息队列配置文件是不一样的；
+测试环境的是：@include.mq.file=mq-dev.properties
+生产环境的是：@include.mq.file=mq.properties
+
+另外，还需要在 application.properties 中增加如下配置属性（至于为什么还要将配置分散到 application.properties 中，也许是早期想得太多）
+```
+# 使用的第三方消息队列组件类型（目前第三方只有 cmq，可以写死）
+mq.type=cmq
+# 本机消费的队列集合
+mq.consume.queues=statLogParseQueue,userCaseTimeLineCacheRebuildQueue,newCaseNotification,caseHasConcludePushQueue,exportStatFileQueue,rvMixStreamOperationQueue,liveStopDisposeQueue,mergeLiveRecordFileQueue,clipsVideoFileQueue
+mq.server.grp1=127.0.0.1:9991,127.0.0.1:9992
+# 有序异步消息组件线程池大小
+serial.mq.worker.pool.size=50
+```
+
+### 6.3 配置属性解释
+在观察完前面的消息队列相关的配置信息后，这里将解释几个关键的配置属性的用途和含义：
+
+- mq.type：
+  早期设想我们可以支持腾讯 CMQ 消息队列服务，未来也可能引入其他第三方平台的消息队列服务，但是后台同时只支持使用其中一种，通过配置该属性来进行切换第三方消息队列平台。目前写死：cmq 即可。
+  
+- mq.consume.queues：
+  本机支持消费处理的一些消息队列，多个队列之间用半角逗号隔开，如果在这里没有配置某个消息队列名称，则应用将不能处理该队列下的异步消息；
+  注意：配置不能换行。
+- mq.server.grp1 ：
+  配置本服务监听接收哪些集群产生的异步消息，基于这些集群配置了一个逻辑组：grp1，后续配置消息队列时使用了该组名，代表该组下的消息队列集合；
+  其实这属于过度设计产生的一个配置属性，目前我们的消息队列组件还没有这么复杂的需求和应用，也没有通过 mq.server.grp1 配置值监听接收集群中的异步消息；
+  但是作为配置文件互相关联的一个属性，必须配置该值，可以随意设置 mq.server.grp1 的值，甚至可以调整组名：grp1 （但是后面的相关配置必须保持一致）
+- 一个异步任务的配置属性：
+```
+# 视频剪辑
+mq.queue.clipsVideoFileQueue=grp1
+worker.mq.clipsVideoFileQueue=worker19
+worker.mq.clipsVideoFileQueue.poolSize=50
+worker.mq.clipsVideoFileQueue.visibilityTimeout=600
+worker.mq.clipsVideoFileQueue.messageClass=cn.ibingli.common.message.mq.video.VideoClipsMessage
+worker.mq.clipsVideoFileQueue.handler=cn.ibingli.worker.video.handler.VideoClipsHandler
+
+说明：
+配置属性：mq.queue.clipsVideoFileQueue=grp1
+包含了两个重要信息：
+1. 新定义了一个消息队列，名字为：clipsVideoFileQueue
+2. 消息队列 clipsVideoFileQueue 属于组 grp1，如果未来有监听接收指定集群下的消息的功能，它也代表着该消息队列将从对应的集群中获取异步消息。
+
+配置属性：worker.mq.clipsVideoFileQueue=worker19
+这个早期预设为工作线程的名字，现在观察代码没发现太大的用处，可以考虑利用好它也可以考虑移除。
+
+配置属性：worker.mq.clipsVideoFileQueue.poolSize=50
+配置这个消息队列的调度器最大同时正在处理的异步消息数量为 50 个，防止异步消息消费端抢占锁定太多的异步消息，造成其他机器空闲。
+
+配置属性：worker.mq.clipsVideoFileQueue.visibilityTimeout=600
+用于支持 CMQ 的一个特征，时间单位（秒）：
+可视化超时时间是指处理消息的超时值。消息队列接受完消息后不会将消息从队列中删除，需要
+用户主动调用[msgqueue/delete_msg]进行消息删除。如果在可视化超时时间内消息还是没删
+除，那么消息将重新可见，供其他开发者接收。
+
+配置属性：worker.mq.clipsVideoFileQueue.messageClass=cn.ibingli.common.message.mq.video.VideoClipsMessage
+这个用于指定消息队列：clipsVideoFileQueue 支持接收的消息类型（类名全路径）。
+
+配置属性：worker.mq.clipsVideoFileQueue.handler=cn.ibingli.worker.video.handler.VideoClipsHandler
+这个用于指定处理队列：clipsVideoFileQueue 的自定义业务处理器（类名全路径）；
+前面提到消息拉取调度器 MQQueueTaskConsumerScheduler 在拉取到了异步消息并解析组
+装好后，提交到线程池中让：MQMessageWorker 进行执行消费，注意在该 woker 中将根据
+具体的消息配置信息，使用具体的业务处理器来处理该异步消息，本配置中使
+用：VideoClipsHandler 来处理异步消息：VideoClipsMessage
+```
